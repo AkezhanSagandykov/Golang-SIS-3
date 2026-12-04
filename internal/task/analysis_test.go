@@ -1,9 +1,12 @@
 package task_test
 
 import (
+	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"taskflow/internal/task"
 )
@@ -47,7 +50,7 @@ func TestAnalyze(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := task.Analyze(tt.text)
+			got, err := task.Analyze(context.Background(), tt.text)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -64,7 +67,7 @@ func TestAnalyze(t *testing.T) {
 
 func TestAnalyze_NothingToAnalyze(t *testing.T) {
 	for _, text := range []string{"", "   ", "!!! --- ...", "🙂"} {
-		if _, err := task.Analyze(text); !errors.Is(err, task.ErrNothingToAnalyze) {
+		if _, err := task.Analyze(context.Background(), text); !errors.Is(err, task.ErrNothingToAnalyze) {
 			t.Errorf("Analyze(%q): err = %v, want ErrNothingToAnalyze", text, err)
 		}
 	}
@@ -72,14 +75,37 @@ func TestAnalyze_NothingToAnalyze(t *testing.T) {
 
 func TestAnalyze_IsDeterministic(t *testing.T) {
 	text := "один два три четыре пять шесть семь восемь девять десять"
-	first, err := task.Analyze(text)
+	first, err := task.Analyze(context.Background(), text)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 50; i++ {
-		got, _ := task.Analyze(text)
+		got, _ := task.Analyze(context.Background(), text)
 		if !slices.Equal(got.Keywords, first.Keywords) {
 			t.Fatalf("run %d: Keywords = %q, first run gave %q", i, got.Keywords, first.Keywords)
 		}
+	}
+}
+
+func TestAnalyze_StopsWhenContextIsCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	got, err := task.Analyze(ctx, strings.Repeat("слово ", 10000))
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got.Words != 0 || got.Keywords != nil {
+		t.Fatalf("canceled analysis returned a result: %+v", got)
+	}
+}
+
+func TestAnalyze_ExpiredDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	if _, err := task.Analyze(ctx, "текст"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 	}
 }

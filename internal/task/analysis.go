@@ -2,6 +2,7 @@ package task
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 	"unicode"
@@ -11,6 +12,8 @@ import (
 const (
 	MaxKeywords   = 3
 	MinKeywordLen = 4
+
+	cancelCheckEvery = 1024
 )
 
 type Result struct {
@@ -20,7 +23,11 @@ type Result struct {
 	Keywords    []string
 }
 
-func Analyze(text string) (Result, error) {
+func Analyze(ctx context.Context, text string) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+
 	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
@@ -29,7 +36,12 @@ func Analyze(text string) (Result, error) {
 	}
 
 	counts := make(map[string]int, len(words))
-	for _, w := range words {
+	for i, w := range words {
+		if i%cancelCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return Result{}, err
+			}
+		}
 		counts[w]++
 	}
 

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -19,23 +21,32 @@ func main() {
 	}
 }
 
-func run() error {
+const shutdownTimeout = 10 * time.Second
+
+func run() (err error) {
 	demo := flag.Bool("demo", false, "добавить несколько задач для демонстрации")
 	workers := flag.Int("workers", service.DefaultWorkers, "количество воркеров (не меньше 2)")
 	queueSize := flag.Int("queue", service.DefaultQueueSize, "вместимость очереди")
+	taskTimeout := flag.Duration("task-timeout", service.DefaultTaskTimeout, "время на анализ одной задачи")
 	flag.Parse()
 
 	clock := service.SystemClock{}
 	svc, err := service.New(storage.NewMemoryStore(), clock, service.DescriptionAnalyzer{}, service.Config{
-		Workers:   *workers,
-		QueueSize: *queueSize,
+		Workers:     *workers,
+		QueueSize:   *queueSize,
+		TaskTimeout: *taskTimeout,
 	})
 	if err != nil {
 		return err
 	}
 	defer func() {
 		fmt.Println("Останавливаю воркеры и жду задачи из очереди...")
-		svc.Shutdown()
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if stopErr := svc.Shutdown(ctx); stopErr != nil {
+			err = errors.Join(err, stopErr)
+			return
+		}
 		fmt.Println("Все воркеры завершились.")
 	}()
 

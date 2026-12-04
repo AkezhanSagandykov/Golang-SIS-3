@@ -1,6 +1,7 @@
 package worker_test
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"sync"
@@ -32,8 +33,15 @@ func newPool(t *testing.T, workers, queueSize int, h worker.Handler) *worker.Poo
 	if err != nil {
 		t.Fatalf("NewPool: %v", err)
 	}
-	t.Cleanup(p.Stop)
+	t.Cleanup(func() { stop(t, p) })
 	return p
+}
+
+func stop(t *testing.T, p *worker.Pool) {
+	t.Helper()
+	if err := p.Stop(context.Background()); err != nil {
+		t.Errorf("Stop: %v", err)
+	}
 }
 
 type recorder struct {
@@ -46,7 +54,7 @@ func newRecorder() *recorder {
 	return &recorder{handled: make(map[task.ID]int), workers: make(map[int]bool)}
 }
 
-func (r *recorder) handle(worker int, id task.ID) {
+func (r *recorder) handle(_ context.Context, worker int, id task.ID) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.handled[id]++
@@ -78,10 +86,10 @@ func newGatedPool(t *testing.T, workers, queueSize int) (*worker.Pool, *gate) {
 	return p, g
 }
 
-func (g *gate) handle(worker int, id task.ID) {
+func (g *gate) handle(ctx context.Context, worker int, id task.ID) {
 	g.started <- id
 	<-g.release
-	g.done.handle(worker, id)
+	g.done.handle(ctx, worker, id)
 }
 
 func (g *gate) open() {
@@ -89,7 +97,7 @@ func (g *gate) open() {
 }
 
 func TestNewPool_InvalidConfig(t *testing.T) {
-	noop := func(int, task.ID) {}
+	noop := func(context.Context, int, task.ID) {}
 	tests := []struct {
 		name      string
 		workers   int
@@ -123,7 +131,7 @@ func TestPool_StartsAndProcessesAllTasks(t *testing.T) {
 			t.Fatalf("Submit(%d): %v", id, err)
 		}
 	}
-	p.Stop()
+	stop(t, p)
 
 	for id := task.ID(1); id <= 20; id++ {
 		if n := rec.count(id); n != 1 {
@@ -153,7 +161,7 @@ func TestPool_ProcessesTasksConcurrently(t *testing.T) {
 		t.Fatal("a task finished before release")
 	}
 	g.open()
-	p.Stop()
+	stop(t, p)
 
 	if g.done.count(1) != 1 || g.done.count(2) != 1 {
 		t.Fatalf("handled: %v", g.done.handled)
@@ -166,7 +174,7 @@ func TestPool_RespectsWorkerLimit(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	open := func() { once.Do(func() { close(release) }) }
-	p := newPool(t, 3, 10, func(_ int, id task.ID) {
+	p := newPool(t, 3, 10, func(_ context.Context, _ int, id task.ID) {
 		n := active.Add(1)
 		for {
 			m := maxActive.Load()
@@ -193,7 +201,7 @@ func TestPool_RespectsWorkerLimit(t *testing.T) {
 		t.Errorf("Queued = %d while all 3 workers are busy, want 3", got)
 	}
 	open()
-	p.Stop()
+	stop(t, p)
 
 	if got := maxActive.Load(); got != 3 {
 		t.Fatalf("max tasks processed at the same time = %d, want 3", got)
@@ -225,7 +233,7 @@ func TestPool_RejectsWhenQueueFull(t *testing.T) {
 	}
 
 	g.open()
-	p.Stop()
+	stop(t, p)
 
 	for id := task.ID(1); id <= 4; id++ {
 		if g.done.count(id) != 1 {
@@ -252,7 +260,7 @@ func TestPool_StopFinishesAcceptedTasks(t *testing.T) {
 
 	stopped := make(chan struct{})
 	go func() {
-		p.Stop()
+		stop(t, p)
 		close(stopped)
 	}()
 
@@ -294,11 +302,11 @@ func TestPool_SubmitAfterStopAndDoubleStop(t *testing.T) {
 	rec := newRecorder()
 	p := newPool(t, 2, 5, rec.handle)
 
-	p.Stop()
+	stop(t, p)
 	if err := p.Submit(1); !errors.Is(err, worker.ErrStopped) {
 		t.Fatalf("Submit after Stop: err = %v, want ErrStopped", err)
 	}
-	p.Stop()
+	stop(t, p)
 
 	if rec.count(1) != 0 {
 		t.Fatal("task submitted after Stop was handled")
@@ -333,9 +341,9 @@ func TestPool_ConcurrentSubmitAndStop(t *testing.T) {
 	}
 
 	close(start)
-	go p.Stop()
+	go stop(t, p)
 	wg.Wait()
-	p.Stop()
+	stop(t, p)
 
 	handled := 0
 	rec.mu.Lock()
@@ -354,7 +362,7 @@ func TestPool_ConcurrentSubmitAndStop(t *testing.T) {
 
 func TestPool_WorkersExitAfterStop(t *testing.T) {
 	before := runtime.NumGoroutine()
-	p, err := worker.NewPool(5, 5, func(int, task.ID) {})
+	p, err := worker.NewPool(5, 5, func(context.Context, int, task.ID) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +370,7 @@ func TestPool_WorkersExitAfterStop(t *testing.T) {
 		t.Fatalf("expected 5 worker goroutines to start")
 	}
 
-	p.Stop()
+	stop(t, p)
 
 	deadline := time.Now().Add(timeout)
 	for runtime.NumGoroutine() > before {
@@ -370,5 +378,131 @@ func TestPool_WorkersExitAfterStop(t *testing.T) {
 			t.Fatalf("goroutines: before=%d after Stop=%d, workers leaked", before, runtime.NumGoroutine())
 		}
 		runtime.Gosched()
+	}
+}
+
+type outcome struct {
+	mu       sync.Mutex
+	done     map[task.ID]bool
+	canceled map[task.ID]bool
+}
+
+func newOutcome() *outcome {
+	return &outcome{done: make(map[task.ID]bool), canceled: make(map[task.ID]bool)}
+}
+
+func (o *outcome) record(id task.ID, canceled bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if canceled {
+		o.canceled[id] = true
+	} else {
+		o.done[id] = true
+	}
+}
+
+func waitUntilStopped(t *testing.T, p *worker.Pool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		err := p.Submit(99)
+		if errors.Is(err, worker.ErrStopped) {
+			return
+		}
+		if !errors.Is(err, worker.ErrQueueFull) {
+			t.Fatalf("Submit while stopping: err = %v", err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pool did not stop accepting tasks")
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestPool_StopDeadlineCancelsUnfinishedTasks(t *testing.T) {
+	started := make(chan task.ID, 10)
+	release := make(chan struct{})
+	var once sync.Once
+	open := func() { once.Do(func() { close(release) }) }
+	out := newOutcome()
+	p, err := worker.NewPool(2, 2, func(ctx context.Context, _ int, id task.ID) {
+		started <- id
+		select {
+		case <-release:
+			out.record(id, false)
+		case <-ctx.Done():
+			out.record(id, true)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(open)
+
+	_ = p.Submit(1)
+	_ = p.Submit(2)
+	receive(t, started)
+	receive(t, started)
+	_ = p.Submit(3)
+	_ = p.Submit(4)
+
+	stopCtx, cancelStop := context.WithCancel(context.Background())
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- p.Stop(stopCtx) }()
+	waitUntilStopped(t, p)
+
+	cancelStop()
+	err = receive(t, stopErr)
+
+	if !errors.Is(err, worker.ErrShutdownTimeout) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stop after its deadline: err = %v, want ErrShutdownTimeout wrapping context.Canceled", err)
+	}
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if len(out.done) != 0 {
+		t.Errorf("tasks finished normally after the deadline: %v", out.done)
+	}
+	for id := task.ID(1); id <= 4; id++ {
+		if !out.canceled[id] {
+			t.Errorf("task %d: handler context was not canceled", id)
+		}
+	}
+}
+
+func TestPool_NormalStopDoesNotCancelTasks(t *testing.T) {
+	started := make(chan task.ID, 10)
+	release := make(chan struct{})
+	var once sync.Once
+	open := func() { once.Do(func() { close(release) }) }
+	out := newOutcome()
+	p, err := worker.NewPool(2, 2, func(ctx context.Context, _ int, id task.ID) {
+		started <- id
+		<-release
+		out.record(id, ctx.Err() != nil)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(open)
+
+	_ = p.Submit(1)
+	_ = p.Submit(2)
+	receive(t, started)
+	receive(t, started)
+	_ = p.Submit(3)
+	_ = p.Submit(4)
+
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- p.Stop(context.Background()) }()
+	waitUntilStopped(t, p)
+	open()
+
+	if err := receive(t, stopErr); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if len(out.canceled) != 0 || len(out.done) != 4 {
+		t.Fatalf("done=%v canceled=%v, want all 4 tasks done with a live context", out.done, out.canceled)
 	}
 }

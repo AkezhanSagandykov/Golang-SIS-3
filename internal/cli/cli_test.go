@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"strings"
 	"sync"
@@ -29,11 +30,11 @@ type app struct {
 func newApp(t *testing.T, proc service.Processor, queueSize int) *app {
 	t.Helper()
 	clock := fixedClock{now: today}
-	svc, err := service.New(storage.NewMemoryStore(), clock, proc, service.Config{Workers: 2, QueueSize: queueSize})
+	svc, err := service.New(storage.NewMemoryStore(), clock, proc, service.Config{Workers: 2, QueueSize: queueSize, TaskTimeout: time.Minute})
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
-	t.Cleanup(svc.Shutdown)
+	t.Cleanup(func() { shutdown(t, svc) })
 	out := &bytes.Buffer{}
 	return &app{svc: svc, cli: cli.New(svc, out, clock), out: out}
 }
@@ -62,7 +63,7 @@ add Подготовиться к защите !high #go #Study @2026-11-24 | П
 add Позвонить в деканат
 submit 1 2
 `)
-	a.svc.Shutdown()
+	shutdown(t, a.svc)
 	out := a.run(t, "list\nshow 1\nshow 2\nstats\n")
 
 	assertContains(t, out,
@@ -137,7 +138,7 @@ cancel 1
 func TestCLI_InvalidStatesAfterProcessing(t *testing.T) {
 	a := newApp(t, nil, 5)
 	a.run(t, "add ok | Hello Go world\nsubmit 1\n")
-	a.svc.Shutdown()
+	shutdown(t, a.svc)
 	out := a.run(t, "submit 1\ncancel 1\nreopen 1\nadd new | текст\nsubmit 2\nshow 2\n")
 
 	assertContains(t, out,
@@ -155,10 +156,10 @@ type gateProcessor struct {
 	once    sync.Once
 }
 
-func (p *gateProcessor) Process(t task.Task) (task.Result, error) {
+func (p *gateProcessor) Process(ctx context.Context, t task.Task) (task.Result, error) {
 	p.started <- t.ID
 	<-p.release
-	return task.Analyze(t.Description)
+	return task.Analyze(ctx, t.Description)
 }
 
 func (p *gateProcessor) open() { p.once.Do(func() { close(p.release) }) }
@@ -201,11 +202,11 @@ func TestCLI_OverdueAndHelp(t *testing.T) {
 }
 
 func TestCLI_ShowsOverdueMark(t *testing.T) {
-	svc, err := service.New(storage.NewMemoryStore(), fixedClock{now: today}, nil, service.Config{Workers: 2, QueueSize: 1})
+	svc, err := service.New(storage.NewMemoryStore(), fixedClock{now: today}, nil, service.Config{Workers: 2, QueueSize: 1, TaskTimeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(svc.Shutdown)
+	t.Cleanup(func() { shutdown(t, svc) })
 	var out bytes.Buffer
 	app := cli.New(svc, &out, fixedClock{now: today.AddDate(0, 0, 7)})
 
@@ -234,5 +235,12 @@ func TestCLI_ReadErrorIsReturned(t *testing.T) {
 	a := newApp(t, nil, 5)
 	if err := a.cli.Run(errReader{}); err == nil || err.Error() != "disk on fire" {
 		t.Fatalf("err = %v, want read error", err)
+	}
+}
+
+func shutdown(t *testing.T, svc *service.Service) {
+	t.Helper()
+	if err := svc.Shutdown(context.Background()); err != nil {
+		t.Errorf("Shutdown: %v", err)
 	}
 }

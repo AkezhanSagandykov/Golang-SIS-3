@@ -1,211 +1,213 @@
-# TaskFlow — Checkpoint 2 (Concurrent Processing)
+# TaskFlow — Checkpoint 3 (Application Integration)
 
-Консольный трекер задач. Каждую задачу можно отправить на **анализ описания**, и этот анализ выполняет **пул воркеров** в фоне.
-Данные хранятся в памяти. Нужен Go 1.22 или новее. Все команды запускаются из папки, где лежит `go.mod`.
+Трекер задач с HTTP API. Каждая задача — это пункт трекера с описанием, а **обработка задачи** — анализ этого описания (слова, символы, ключевые слова). Анализ выполняет **пул воркеров** в фоне, HTTP-обработчики только ставят задачи в очередь.
+Данные хранятся в памяти. Нужен Go 1.22 или новее, сторонних библиотек нет. Все команды запускаются из папки, где лежит `go.mod`.
 
-## 1. Что делает приложение
+## 1. Сборка и запуск
 
-Задача (`task.Task`) — это пункт трекера: название, описание, приоритет, теги и дедлайн (всё это есть с Checkpoint 1).
-
-**Обработка задачи** — анализ её описания (`task.Analyze`). Результат сохраняется в самой задаче (`Task.Result`):
-
-| Поле результата | Что считается |
-|---|---|
-| `Words` | количество слов (буквы и цифры, регистр не важен) |
-| `Characters` | количество символов, то есть рун, а не байтов: кириллица считается правильно |
-| `UniqueWords` | количество разных слов |
-| `Keywords` | до 3 самых частых слов длиной от 4 букв; при равном количестве — по алфавиту |
-
-Если в описании нет ни одного слова, анализ невозможен, и задача переходит в статус `failed` с причиной `description has no words to analyze`.
-
-## 2. Как задачи создаются и отправляются
-
-1. `add` создаёт задачу. Данные проверяются (`task.New`), задача получает уникальный ID и статус `todo`.
-2. `submit <id>` отправляет задачу на анализ:
-   - статус атомарно меняется `todo → queued` (одна операция под блокировкой хранилища);
-   - ID задачи кладётся в очередь пула;
-   - `submit` сразу возвращается и не ждёт, пока воркер закончит.
-3. Воркер достаёт ID из очереди, переводит задачу в `in_progress`, анализирует описание и сохраняет результат (`done`) или ошибку (`failed`).
-
-## 3–6. Пул воркеров и очередь
-
-```
- submit(id)                                  ┌──────────► Воркер 1 ──┐
-     │ 1. todo → queued (под Lock)          │                        │ 3. queued → in_progress
-     ▼                                       │                        │ 4. анализ (без блокировок)
- ┌──────────────────────────────┐            ├──────────► Воркер 2 ──┤ 5. → done / failed
- │ Очередь: chan task.ID         │ ─ range ──┤                        │
- │ буферизованный, ёмкость 10    │            └──────────► Воркер 3 ──┘
- └──────────────────────────────┘                                     │
-     2. отправка без блокировки (select/default)                       ▼
-                                                    ┌──────────────────────────────────┐
-                                                    │ MemoryStore                       │
-                                                    │ map[ID]Task + sync.RWMutex        │
-                                                    └──────────────────────────────────┘
+```bash
+go run ./cmd/server
 ```
 
-| Параметр | Значение |
-|---|---|
-| Воркеров | **3** по умолчанию (флаг `-workers`, минимум 2) |
-| Вместимость очереди | **10** по умолчанию (флаг `-queue`) |
-| Очередь | буферизованный канал `chan task.ID` (`internal/worker/pool.go`) |
-| Воркеры | создаются один раз в `worker.NewPool` и читают канал в цикле `for id := range queue` |
+Сервер слушает `:8080`. Остановка — **Ctrl+C**: сервер завершается штатно (см. раздел 5).
 
-- Число горутин фиксировано: на каждую задачу новая горутина не создаётся.
-- В очереди лежит **ID**, а не копия задачи: воркер берёт актуальное состояние из хранилища.
-- Порядок завершения задач не гарантирован, и код от него не зависит.
-
-**Когда очередь заполнена**, задача отклоняется (вариант A из спецификации):
-
-- `Pool.Submit` делает отправку через `select { case queue <- id: ... default: return ErrQueueFull }` и поэтому никогда не блокируется;
-- сервис возвращает задачу из `queued` обратно в `todo` и возвращает ошибку `queue is full`;
-- задачу можно отправить ещё раз позже. В `in_progress` она не попадает.
-
-Блокирующая отправка здесь не используется, чтобы вызывающий не мог зависнуть навсегда, если пул уже остановлен.
-
-## 7. Статусы задачи
-
-| Статус | Значит |
-|---|---|
-| `todo` | создана, ещё не отправлена (Pending) |
-| `queued` | принята в очередь, ждёт воркера |
-| `in_progress` | воркер анализирует её прямо сейчас (Processing) |
-| `done` | анализ завершён, результат сохранён (Completed) |
-| `failed` | анализ не удался, причина сохранена в `FailReason` |
-| `cancelled` | отменена пользователем |
-
-| Откуда | Куда можно | Кто делает |
+| Флаг | По умолчанию | Что задаёт |
 |---|---|---|
-| todo | queued, cancelled | `submit`, `cancel` |
-| queued | in_progress | воркер |
-| queued | todo | откат, если очередь полна или пул остановлен |
-| in_progress | done, failed | воркер |
-| failed, cancelled | todo | `reopen` (повторная попытка) |
-| done | — | финальный статус |
+| `-addr` | `:8080` | адрес HTTP-сервера |
+| `-workers` | `3` | число воркеров (минимум 2) |
+| `-queue` | `10` | вместимость очереди |
+| `-task-timeout` | `5s` | сколько времени даётся на анализ одной задачи |
+| `-shutdown-timeout` | `10s` | сколько ждать задачи при остановке |
+| `-delay` | `0` | **только для демонстрации**: задержка перед анализом, чтобы увидеть очередь, таймаут и остановку вживую |
 
-Все переходы описаны в таблице `transitions` (`internal/task/status.go`), любой другой переход возвращает `ErrInvalidTransition`. Поэтому:
+Собрать бинарник: `go build -o taskflow-server ./cmd/server`.
 
-- повторный `submit` задачи в `queued` или `in_progress` даёт ошибку, и одну задачу не могут обработать два воркера;
-- `submit` задачи в `done` даёт ошибку;
-- удалить задачу в `queued` или `in_progress` нельзя (`ErrTaskBusy`);
-- `reopen` разрешён только из `failed` и `cancelled`.
+Консольная версия из Checkpoint 1–2 тоже работает: `go run ./cmd/taskflow -demo`.
 
-## 8. Синхронизация общих данных
+## 2. HTTP API
 
-| Общие данные | Кто к ним обращается | Чем защищены |
+| Метод и путь | Что делает | Успех |
 |---|---|---|
-| `map` задач и счётчик `lastID` в `MemoryStore` | CLI, `Submit`, все воркеры | `sync.RWMutex`: `Lock` для записи, `RLock` для `Get`/`List` |
-| Флаг `stopped` и отправка в канал в `Pool` | `Submit` и `Stop` из разных горутин | `sync.Mutex` |
-| Очередь | `Submit` пишет, воркеры читают | сам канал |
-| Ожидание завершения воркеров | `Stop` | `sync.WaitGroup` |
+| `POST /tasks` | создаёт задачу и ставит её в очередь на анализ | `202 Accepted` |
+| `GET /tasks/{id}` | текущий статус задачи и результат, если он готов | `200 OK` |
+| `GET /tasks?status=done` | список задач, фильтр `status` необязателен | `200 OK` |
+| `GET /stats` | сколько задач в каждом статусе, состояние очереди | `200 OK` |
 
-- **Проверка и изменение статуса — одна операция.** `MemoryStore.Update(id, change)` под одним `Lock` читает задачу, вызывает `change` и сохраняет результат. Если бы проверка и запись шли отдельными вызовами, две горутины могли бы одновременно увидеть `todo` и обе поставить задачу в очередь. Это проверяет тест `TestSubmit_SameTaskFromManyGoroutines`.
-- **Наружу отдаются только копии.** В map лежат значения `task.Task`, а не указатели. `Get`, `List` и `Update` возвращают `Clone()`, и слайсы (`Tags`, `Keywords`) тоже копируются. Поэтому изменяемые поля задач не разделяются между горутинами.
-- **Анализ выполняется без блокировки.** Воркер держит `Lock` только на время смены статуса; сам `Process` работает без блокировок, поэтому чтение и другие задачи не ждут.
-- **Взаимоблокировок нет.** `change` внутри `Update` не обращается к хранилищу повторно (мьютекс в Go не реентерабельный), и ни один код не держит две блокировки одновременно.
+### POST /tasks
 
-## 9. Остановка воркеров
+Поля запроса: `title` (обязательно), `description` (что анализировать), `priority` (`low` / `medium` / `high`, по умолчанию `medium`), `tags`, `deadline` (RFC 3339, например `2026-12-31T23:59:00+05:00`).
 
-`Service.Shutdown()` → `Pool.Stop()`:
+```bash
+curl -i -X POST localhost:8080/tasks -H 'Content-Type: application/json' \
+  -d '{"title":"Сдать CP3","priority":"high","tags":["go"],"description":"Повторить HTTP API, контексты и graceful shutdown. Повторить тесты."}'
+```
+```
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+Location: /tasks/1
 
-1. Под `mu` ставится `stopped = true` и закрывается канал. Канал закрывает только пул, потому что только он в него пишет.
-2. С этого момента `Submit` возвращает `ErrStopped`. Задача при этом возвращается в `todo` и не теряется.
-3. Воркеры дочитывают всё, что уже лежит в канале: `range` по закрытому каналу заканчивается, только когда канал пуст. Принятые задачи не пропадают.
-4. `wg.Wait()` ждёт, пока все воркеры выйдут.
+{"id":1,"title":"Сдать CP3","description":"Повторить HTTP API, контексты и graceful shutdown. Повторить тесты.","status":"queued","priority":"high","tags":["go"],"created_at":"2026-12-04T17:33:22.970311131+05:00","updated_at":"2026-12-04T17:33:22.970316418+05:00"}
+```
 
-Повторный вызов `Stop` безопасен: канал уже закрыт, вызов просто дожидается воркеров. Паники `send on closed channel` не будет, потому что проверка `stopped` и отправка выполняются под тем же мьютексом, что и закрытие. Отправка не блокируется (`select`/`default`), поэтому удерживание мьютекса не может привести к взаимоблокировке со `Stop`.
+Ответ приходит сразу: статус `queued`, анализ ещё не выполнен.
 
-При выходе из программы (`exit` или конец ввода) `main` вызывает `Shutdown` через `defer`.
+### GET /tasks/{id}
 
-## 10. Запуск
+```bash
+curl localhost:8080/tasks/1
+```
+```json
+{"id":1,"title":"Сдать CP3","description":"Повторить HTTP API, контексты и graceful shutdown. Повторить тесты.","status":"done","priority":"high","tags":["go"],"created_at":"2026-12-04T17:33:22.970311131+05:00","updated_at":"2026-12-04T17:33:22.9704156+05:00","worker":1,"result":{"words":9,"characters":67,"unique_words":8,"keywords":["повторить","graceful","http"]}}
+```
 
-| Что | Команда |
+`result` есть только у задачи в статусе `done`. У задачи в статусе `failed` вместо него поле `error`:
+
+```json
+{"id":2,"title":"Позвонить в деканат","status":"failed","priority":"medium","created_at":"...","updated_at":"...","worker":2,"error":"description has no words to analyze"}
+```
+
+### GET /stats
+
+```json
+{"statuses":{"cancelled":0,"done":1,"failed":1,"in_progress":0,"queued":0,"todo":0},"queued":0,"capacity":10,"workers":3}
+```
+
+### Ошибки
+
+Тело ошибки всегда `{"error": "..."}`.
+
+| Ситуация | Код | Пример `error` |
+|---|---|---|
+| Пустое тело | 400 | `request body is empty, expected a JSON object` |
+| Сломанный JSON, неверный тип поля | 400 | `invalid JSON: unexpected EOF` |
+| Неизвестное поле | 400 | `invalid JSON: json: unknown field "owner"` |
+| Два JSON-объекта подряд | 400 | `request body must contain a single JSON object` |
+| Тело больше 1 МБ | 413 | `request body must be at most 1048576 bytes` |
+| JSON правильный, но данные не прошли проверку | 422 | `validation failed: title must not be empty` |
+| Неверный id в пути | 400 | `task id must be a positive integer, got "abc"` |
+| Задачи нет | 404 | `task 99 not found` |
+| Очередь заполнена | 503 + `Retry-After: 1` | `task queue is full, try again later` |
+| Сервер останавливается | 503 | `server is shutting down, new tasks are not accepted` |
+| Метод не тот (например, `DELETE /tasks/1`) | 405 + `Allow` | |
+
+## 3. Как HTTP API работает с пулом воркеров
+
+```
+POST /tasks ─► decodeJSON ─► CreateAndSubmit(r.Context(), params)
+                               1. ctx.Err()? запрос уже отменён → ничего не создаём
+                               2. Create: проверка данных, задача в todo
+                               3. Submit: todo → queued, ID в канал (без ожидания)
+                                  очередь полна → задача удаляется, 503
+             ◄─ 202 {"id":1,"status":"queued"}
+
+           Воркер 1..3:  ID из канала → queued → in_progress → анализ → done / failed
+GET /tasks/1 ─► Get (RLock) ─► 200 с текущим статусом
+```
+
+- Обработчики **не анализируют задачи сами** и не ждут результата: они только вызывают `CreateAndSubmit`, который кладёт ID в буферизованный канал. Анализ делают воркеры пула из Checkpoint 2.
+- `POST` либо полностью принимается (задача в очереди), либо не меняет ничего: если очередь полна или сервер останавливается, созданная задача удаляется, и клиент получает 503.
+- `net/http` обрабатывает каждый запрос в своей горутине. Общие данные защищены так же, как в CP2: map задач под `sync.RWMutex`, смена статуса — один атомарный `Update`, наружу отдаются копии (`Clone`).
+
+## 4. Отмена и таймауты
+
+| Контекст | Где создаётся | Что отменяет |
+|---|---|---|
+| Контекст запроса `r.Context()` | `net/http` | Проверяется в `CreateAndSubmit` до создания задачи: если клиент уже отключился, задача не создаётся. **В воркер не передаётся.** |
+| Базовый контекст пула | `worker.NewPool`, `context.WithCancel` | Отменяется, только если остановка не уложилась в дедлайн (раздел 5). |
+| Таймаут обработки | `service.process`, `context.WithTimeout(ctx, TaskTimeout)` | Анализ одной задачи. По умолчанию 5 секунд. |
+
+- **Запрос не отменяет принятую задачу.** Воркер получает контекст пула, а не контекст HTTP-запроса. Если клиент закрыл соединение после ответа `202`, задача всё равно будет обработана. Это проверяет тест `TestRequestContextDoesNotCancelAcceptedTask`.
+- **Анализ реагирует на отмену.** `task.Analyze(ctx, text)` проверяет `ctx.Err()` перед началом и каждые 1024 слова. `DelayedProcessor` (флаг `-delay`) ждёт через `select` либо таймер, либо `ctx.Done()`.
+- **Таймаут не превращается в успех.** Если анализ вернул ошибку или контекст истёк, задача переходит в `failed` с причиной `processing timed out after 5s` или `processing canceled: shutdown deadline exceeded`. Даже если анализ вернул результат уже после дедлайна, задача не станет `done`.
+- **Нет утечек горутин и «зависших» статусов.** `cancel()` вызывается через `defer`, воркер всегда записывает итоговый статус, а остановка пула дожидается выхода всех воркеров.
+
+Пример с таймаутом:
+
+```bash
+go run ./cmd/server -task-timeout 1s -delay 3s
+curl -s -X POST localhost:8080/tasks -d '{"title":"долгая","description":"текст для анализа"}'   # "status":"queued"
+curl -s localhost:8080/tasks/1   # через секунду: "status":"failed","error":"processing timed out after 1s"
+```
+
+## 5. Graceful shutdown
+
+`cmd/server` ловит `SIGINT` (Ctrl+C) и `SIGTERM` через `signal.NotifyContext` и вызывает `server.Run`, который делает по порядку:
+
+1. `svc.StopAccepting()` — пул помечается остановленным и закрывает канал. Новые `POST` получают 503.
+2. `srv.Shutdown(ctx)` — HTTP-сервер закрывает порт и дожидается запросов, которые уже выполняются.
+3. `svc.Shutdown(ctx)` — воркеры дочитывают канал: принятые задачи доделываются.
+4. `wg.Wait()` внутри пула — ждём, пока все воркеры выйдут.
+5. На шаги 2–4 есть **один общий дедлайн** `-shutdown-timeout` (`context.WithTimeout`).
+6. Если дедлайн истёк, пул отменяет свой базовый контекст: анализ прерывается, незавершённые задачи становятся `failed` с причиной `processing canceled: shutdown deadline exceeded`. Пул всё равно дожидается выхода воркеров. `Run` возвращает ошибку `shutdown deadline exceeded`, программа пишет её в лог и выходит с кодом 1.
+
+Без паники и гонок: канал закрывается один раз и только пулом, проверка `stopped` и отправка в канал идут под одним мьютексом, а отправка не блокируется.
+
+```
+$ go run ./cmd/server -delay 3s
+2026/12/04 17:33:31 TaskFlow API listening on [::]:8080 (workers: 3, queue: 10, task timeout: 5s)
+^C
+2026/12/04 17:33:32 shutdown started: new tasks are rejected, waiting up to 10s for accepted tasks
+2026/12/04 17:33:38 stopped: all accepted tasks finished, workers exited
+```
+
+Если дедлайн истёк (`-delay 10s -shutdown-timeout 2s`):
+
+```
+2026/12/04 17:33:41 shutdown started: new tasks are rejected, waiting up to 2s for accepted tasks
+2026/12/04 17:33:43 error: shutdown: shutdown deadline exceeded, unfinished tasks were canceled: context deadline exceeded
+exit status 1
+```
+
+## 6. Тесты
+
+| Команда | Что проверяет |
 |---|---|
-| Запустить с демо-задачами | `go run ./cmd/taskflow -demo` |
-| Свои настройки пула | `go run ./cmd/taskflow -demo -workers 4 -queue 20` |
-| Маленькая очередь, чтобы увидеть отказ | `go run ./cmd/taskflow -demo -workers 2 -queue 1`, затем `submit 1 2 3 4` |
-| Все тесты | `go test ./...` |
-| Тесты с детектором гонок | `go test -race ./...` |
-| Тесты пула подробно | `go test -race -v ./internal/worker` |
-| Проверки | `gofmt -l .` и `go vet ./...` |
+| `gofmt -l .` | форматирование (вывод должен быть пустым) |
+| `go vet ./...` | статические проверки |
+| `go test ./...` | все тесты (109 тестов и 76 подтестов) |
+| `go test -race ./...` | те же тесты с детектором гонок |
+| `go test -race -v ./internal/httpapi ./internal/server` | только тесты CP3 по именам |
 
-**GoLand:** открой `cmd/taskflow/main.go` и нажми зелёный ▶ рядом с `func main()`. Флаги задаются в Run → Edit Configurations → Program arguments.
-
-### Команды в программе
-
-```
-add <название> [!low|!medium|!high] [#тег ...] [@ГГГГ-ММ-ДД] [| описание]
-submit <id> [id ...]          отправить задачи на анализ
-list [статус] [!приоритет] [#тег]
-show <id>                     подробности и результат анализа
-cancel <id> | reopen <id>
-delete <id>
-overdue | stats | help | exit
-```
-
-### Пример сессии
-
-```
-$ go run ./cmd/taskflow -demo
-> submit 1 2 3 4 5
-задача #1 в очереди
-задача #2 в очереди
-задача #3 в очереди
-задача #4 в очереди
-ошибка: нельзя перевести задачу #5 из cancelled в queued (submit: task 5: cancelled -> queued: invalid status transition)
-> list
-#1   done         high    Подготовиться к защите Checkpoint 2  #go #study  до 24.11.2026  [20 слов, воркер 3]
-#2   done         high    Написать тесты для пула  #go  [20 слов, воркер 1]
-#3   done         low     Прочитать про горутины  #go #reading  [9 слов, воркер 2]
-#4   failed       medium  Позвонить в деканат  [ошибка анализа, воркер 3]
-#5   cancelled    low     Купить продукты
-> show 1
-  ...
-  анализ:    20 слов, 159 символов, 15 уникальных слов
-  ключевые:  воркеры, очередь, повторить
-  воркер:    3
-> submit 1
-ошибка: нельзя перевести задачу #1 из done в queued (submit: task 1: done -> queued: invalid status transition)
-> exit
-Останавливаю воркеры и жду задачи из очереди...
-Все воркеры завершились.
-```
-
-Номера воркеров в выводе зависят от планировщика и меняются от запуска к запуску.
-
-## Тесты
-
-| Требование спецификации (раздел 9) | Тест |
+| Требование (раздел 5 спецификации) | Тест |
 |---|---|
-| 1. Запуск пула | `TestPool_StartsAndProcessesAllTasks`, `TestNewPool_InvalidConfig` |
-| 2–3. Асинхронная отправка, много задач | `TestSubmit_ProcessesTasksAndStoresTheirOwnResults` |
-| 4. Задачи действительно обрабатываются одновременно | `TestPool_ProcessesTasksConcurrently`, `TestSubmit_DoesNotWaitAndTasksRunConcurrently` |
-| 5–6. Правильные результаты и статусы | `TestSubmit_ProcessesTasksAndStoresTheirOwnResults`, `TestSubmit_ProcessingFailureMarksTaskFailed`, `TestAnalyze` |
-| 7. Повторная и недопустимая отправка | `TestSubmit_RejectsInvalidStates`, `TestSubmit_SameTaskFromManyGoroutines` |
-| 8. Полная очередь | `TestPool_RejectsWhenQueueFull`, `TestSubmit_QueueFullKeepsTaskInTodo` |
-| 9. Безопасный конкурентный доступ | `TestUpdate_IsAtomic`, `TestUpdate_NoLostUpdates`, `TestConcurrentReadsDuringProcessing`, `TestConcurrentCreateGivesUniqueIDs` |
-| 10. Остановка воркеров | `TestPool_StopFinishesAcceptedTasks`, `TestPool_WorkersExitAfterStop`, `TestShutdown_FinishesAcceptedTasksAndRejectsNewOnes` |
-| 11. Отказ после остановки | `TestPool_SubmitAfterStopAndDoubleStop`, `TestPool_ConcurrentSubmitAndStop` |
-| Лимит одновременной работы | `TestPool_RespectsWorkerLimit`: при 3 воркерах одновременно работают ровно 3 задачи |
+| 1. Создание задачи через HTTP | `TestCreateTask_Accepted` |
+| 2. Неверный ввод и сломанный JSON | `TestCreateTask_InvalidRequests` (11 случаев) |
+| 3. Получение задачи | `TestGetTask_ReturnsResultAfterProcessing` |
+| 4. Несуществующая задача | `TestGetTask_NotFoundAndBadID` |
+| 5. Коды и данные ответа | все тесты `httpapi`, плюс `TestRoutingAndMethods`, `TestListAndStats` |
+| 6. HTTP и асинхронная обработка | `TestCreateTask_DoesNotWaitForProcessing` |
+| 7. Одновременные HTTP-запросы | `TestConcurrentRequests` (40 POST и 40 GET одновременно) |
+| 8. Полная очередь | `TestCreateTask_QueueFull`, `TestCreateAndSubmit_QueueFullCreatesNothing` |
+| 9. Отмена | `TestRequestContextDoesNotCancelAcceptedTask`, `TestCanceledRequestCreatesNoTask`, `TestShutdown_DeadlineCancelsUnfinishedTasks`, `TestPool_StopDeadlineCancelsUnfinishedTasks`, `TestAnalyze_StopsWhenContextIsCanceled` |
+| 10. Таймаут | `TestProcessing_TimeoutMarksTaskFailed`, `TestProcessing_ResultAfterDeadlineIsNotCompleted`, `TestTimedOutTaskIsReportedAsFailed` |
+| 11. Остановка и завершение воркеров | `TestRun_GracefulShutdownFinishesAcceptedTasks`, `TestRun_ShutdownTimeoutCancelsUnfinishedTasks`, `TestPool_NormalStopDoesNotCancelTasks` |
+| 12. Отказ после начала остановки | `TestSubmissionsRejectedAfterShutdownBegins`, `TestStopAccepting_RejectsSubmissionsButKeepsReads` |
 
-Тесты не зависят от порядка завершения задач и не используют `time.Sleep`. Чтобы задача «зависла» в воркере, тестовый обработчик ждёт сигнала из канала `release`. Таймаут в 2 секунды используется только как страховка от зависшего теста.
+Тесты не используют `time.Sleep` для синхронизации: воркер «задерживается» тестовым обработчиком, который ждёт сигнала из канала. Тесты сервера поднимают настоящий `net.Listener` на `127.0.0.1:0` и проверяют остановку целиком.
 
 ## Структура
 
 ```
 taskflow/
-├── cmd/taskflow/main.go        сборка приложения, флаги, Shutdown при выходе
+├── cmd/server/main.go          HTTP-сервер: флаги, сигналы, server.Run
+├── cmd/taskflow/main.go        консольная версия из CP1–2
 └── internal/
-    ├── task/                   доменная модель
-    │   ├── task.go             Task, New, TransitionTo, Start, Complete, Fail, Reopen, Clone
-    │   ├── status.go           статусы и таблица переходов
-    │   ├── analysis.go         Analyze — обработка задачи
-    │   ├── priority.go
-    │   └── errors.go
+    ├── task/                   домен: Task, статусы, Analyze(ctx, text), ошибки
     ├── storage/memory.go       MemoryStore: map + RWMutex, атомарный Update
-    ├── worker/pool.go          пул: очередь-канал, воркеры, Submit, Stop
-    ├── service/service.go      Submit, process (работа воркера), Shutdown, фильтры, статистика
-    └── cli/cli.go              команды
+    ├── worker/pool.go          пул: канал, воркеры, Submit, Close, Stop(ctx)
+    ├── service/service.go      CreateAndSubmit, process (таймаут), Shutdown(ctx)
+    ├── httpapi/httpapi.go      обработчики, JSON, коды ответов
+    ├── server/server.go        Run: HTTP-сервер + порядок остановки
+    └── cli/cli.go              консольные команды
 ```
 
-`service` не импортирует `storage`: хранилище он знает только через интерфейс `Repository`, а связывает их `main`. Пакеты `storage` и `worker` ничего не знают о `service`.
+## Статусы задачи (с Checkpoint 2)
+
+| Откуда | Куда | Кто делает |
+|---|---|---|
+| todo | queued | `POST /tasks` (или `submit` в консоли) |
+| queued | in_progress | воркер |
+| queued | todo | откат, если очередь полна или пул остановлен |
+| in_progress | done / failed | воркер: результат, ошибка анализа, таймаут или отмена |
+| failed, cancelled | todo | `reopen` в консоли |
+| done | — | финальный статус |

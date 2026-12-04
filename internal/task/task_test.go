@@ -1,6 +1,7 @@
 package task_test
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -106,7 +107,7 @@ func TestNew_TitleLengthCountsRunesNotBytes(t *testing.T) {
 
 func TestLifecycle_Success(t *testing.T) {
 	tk := mustNew(t, task.Params{Title: "x", Description: "Hello Go world"})
-	result, _ := task.Analyze(tk.Description)
+	result, _ := task.Analyze(context.Background(), tk.Description)
 
 	if err := tk.TransitionTo(task.StatusQueued, now.Add(time.Minute)); err != nil {
 		t.Fatalf("todo -> queued: %v", err)

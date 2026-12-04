@@ -1,6 +1,8 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -12,8 +14,9 @@ import (
 )
 
 const (
-	DefaultWorkers   = 3
-	DefaultQueueSize = 10
+	DefaultWorkers     = 3
+	DefaultQueueSize   = 10
+	DefaultTaskTimeout = 5 * time.Second
 )
 
 type Repository interface {
@@ -33,18 +36,36 @@ type SystemClock struct{}
 func (SystemClock) Now() time.Time { return time.Now() }
 
 type Processor interface {
-	Process(t task.Task) (task.Result, error)
+	Process(ctx context.Context, t task.Task) (task.Result, error)
 }
 
 type DescriptionAnalyzer struct{}
 
-func (DescriptionAnalyzer) Process(t task.Task) (task.Result, error) {
-	return task.Analyze(t.Description)
+func (DescriptionAnalyzer) Process(ctx context.Context, t task.Task) (task.Result, error) {
+	return task.Analyze(ctx, t.Description)
+}
+
+type DelayedProcessor struct {
+	Next  Processor
+	Delay time.Duration
+}
+
+func (p DelayedProcessor) Process(ctx context.Context, t task.Task) (task.Result, error) {
+	timer := time.NewTimer(p.Delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return task.Result{}, ctx.Err()
+	case <-timer.C:
+	}
+	return p.Next.Process(ctx, t)
 }
 
 type Config struct {
-	Workers   int
-	QueueSize int
+	Workers     int
+	QueueSize   int
+	TaskTimeout time.Duration
 }
 
 type QueueInfo struct {
@@ -54,20 +75,24 @@ type QueueInfo struct {
 }
 
 type Service struct {
-	repo  Repository
-	clock Clock
-	proc  Processor
-	pool  *worker.Pool
+	repo        Repository
+	clock       Clock
+	proc        Processor
+	taskTimeout time.Duration
+	pool        *worker.Pool
 }
 
 func New(repo Repository, clock Clock, proc Processor, cfg Config) (*Service, error) {
+	if cfg.TaskTimeout <= 0 {
+		return nil, fmt.Errorf("new service: %w: task timeout must be positive, got %s", worker.ErrInvalidConfig, cfg.TaskTimeout)
+	}
 	if clock == nil {
 		clock = SystemClock{}
 	}
 	if proc == nil {
 		proc = DescriptionAnalyzer{}
 	}
-	s := &Service{repo: repo, clock: clock, proc: proc}
+	s := &Service{repo: repo, clock: clock, proc: proc, taskTimeout: cfg.TaskTimeout}
 
 	pool, err := worker.NewPool(cfg.Workers, cfg.QueueSize, s.process)
 	if err != nil {
@@ -87,6 +112,25 @@ func (s *Service) Create(p task.Params) (task.Task, error) {
 		return task.Task{}, fmt.Errorf("create: %w", err)
 	}
 	return created, nil
+}
+
+func (s *Service) CreateAndSubmit(ctx context.Context, p task.Params) (task.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return task.Task{}, fmt.Errorf("create: %w", err)
+	}
+	created, err := s.Create(p)
+	if err != nil {
+		return task.Task{}, err
+	}
+
+	queued, err := s.Submit(created.ID)
+	if err != nil {
+		if delErr := s.repo.Delete(created.ID); delErr != nil {
+			return task.Task{}, fmt.Errorf("%w; cleanup: %w", err, delErr)
+		}
+		return task.Task{}, err
+	}
+	return queued, nil
 }
 
 func (s *Service) Get(id task.ID) (task.Task, error) {
@@ -117,7 +161,7 @@ func (s *Service) Submit(id task.ID) (task.Task, error) {
 	return queued, nil
 }
 
-func (s *Service) process(workerID int, id task.ID) {
+func (s *Service) process(ctx context.Context, workerID int, id task.ID) {
 	t, err := s.repo.Update(id, func(t *task.Task) error {
 		return t.Start(workerID, s.clock.Now())
 	})
@@ -126,11 +170,17 @@ func (s *Service) process(workerID int, id task.ID) {
 		return
 	}
 
-	result, procErr := s.proc.Process(t)
+	ctx, cancel := context.WithTimeout(ctx, s.taskTimeout)
+	defer cancel()
+
+	result, procErr := s.proc.Process(ctx, t)
+	if procErr == nil {
+		procErr = ctx.Err()
+	}
 
 	_, err = s.repo.Update(id, func(t *task.Task) error {
 		if procErr != nil {
-			return t.Fail(procErr.Error(), s.clock.Now())
+			return t.Fail(s.failReason(procErr), s.clock.Now())
 		}
 		return t.Complete(result, s.clock.Now())
 	})
@@ -139,8 +189,26 @@ func (s *Service) process(workerID int, id task.ID) {
 	}
 }
 
-func (s *Service) Shutdown() {
-	s.pool.Stop()
+func (s *Service) failReason(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Sprintf("processing timed out after %s", s.taskTimeout)
+	case errors.Is(err, context.Canceled):
+		return "processing canceled: shutdown deadline exceeded"
+	default:
+		return err.Error()
+	}
+}
+
+func (s *Service) StopAccepting() {
+	s.pool.Close()
+}
+
+func (s *Service) Shutdown(ctx context.Context) error {
+	if err := s.pool.Stop(ctx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) Queue() QueueInfo {

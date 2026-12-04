@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -46,10 +47,10 @@ type blockingProcessor struct {
 	once    sync.Once
 }
 
-func (p *blockingProcessor) Process(t task.Task) (task.Result, error) {
+func (p *blockingProcessor) Process(ctx context.Context, t task.Task) (task.Result, error) {
 	p.started <- t.ID
 	<-p.release
-	return task.Analyze(t.Description)
+	return task.Analyze(ctx, t.Description)
 }
 
 func (p *blockingProcessor) open() {
@@ -61,21 +62,21 @@ type countingProcessor struct {
 	calls map[task.ID]int
 }
 
-func (p *countingProcessor) Process(t task.Task) (task.Result, error) {
+func (p *countingProcessor) Process(ctx context.Context, t task.Task) (task.Result, error) {
 	p.mu.Lock()
 	p.calls[t.ID]++
 	p.mu.Unlock()
-	return task.Analyze(t.Description)
+	return task.Analyze(ctx, t.Description)
 }
 
 func newService(t *testing.T, proc service.Processor, workers, queueSize int) (*service.Service, *fakeClock) {
 	t.Helper()
 	clock := &fakeClock{now: start}
-	svc, err := service.New(storage.NewMemoryStore(), clock, proc, service.Config{Workers: workers, QueueSize: queueSize})
+	svc, err := service.New(storage.NewMemoryStore(), clock, proc, service.Config{Workers: workers, QueueSize: queueSize, TaskTimeout: time.Minute})
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
-	t.Cleanup(svc.Shutdown)
+	t.Cleanup(func() { shutdown(t, svc) })
 	return svc, clock
 }
 
@@ -124,7 +125,12 @@ func mustGet(t *testing.T, svc *service.Service, id task.ID) task.Task {
 }
 
 func TestNew_InvalidConfig(t *testing.T) {
-	for _, cfg := range []service.Config{{Workers: 1, QueueSize: 5}, {Workers: 2, QueueSize: 0}, {}} {
+	for _, cfg := range []service.Config{
+		{Workers: 1, QueueSize: 5, TaskTimeout: time.Second},
+		{Workers: 2, QueueSize: 0, TaskTimeout: time.Second},
+		{Workers: 2, QueueSize: 5, TaskTimeout: 0},
+		{},
+	} {
 		svc, err := service.New(storage.NewMemoryStore(), nil, nil, cfg)
 		if !errors.Is(err, worker.ErrInvalidConfig) || svc != nil {
 			t.Errorf("New(%+v) = %v, %v; want ErrInvalidConfig", cfg, svc, err)
@@ -175,11 +181,11 @@ func TestSubmit_ProcessesTasksAndStoresTheirOwnResults(t *testing.T) {
 		}
 	}
 
-	svc.Shutdown()
+	shutdown(t, svc)
 
 	for id, desc := range descriptions {
 		got := mustGet(t, svc, id)
-		want, _ := task.Analyze(strings.TrimSpace(desc))
+		want, _ := task.Analyze(context.Background(), strings.TrimSpace(desc))
 		if got.Status() != task.StatusDone {
 			t.Errorf("task %d: status %s, want done", id, got.Status())
 			continue
@@ -219,7 +225,7 @@ func TestSubmit_DoesNotWaitAndTasksRunConcurrently(t *testing.T) {
 	}
 
 	proc.open()
-	svc.Shutdown()
+	shutdown(t, svc)
 
 	for _, id := range []task.ID{a.ID, b.ID} {
 		if got := mustGet(t, svc, id); got.Status() != task.StatusDone {
@@ -273,7 +279,7 @@ func TestSubmit_RejectsInvalidStates(t *testing.T) {
 	}
 
 	proc.open()
-	svc.Shutdown()
+	shutdown(t, svc)
 
 	if _, err := svc.Submit(running.ID); !errors.Is(err, task.ErrInvalidTransition) {
 		t.Errorf("Submit of done task: err = %v, want ErrInvalidTransition", err)
@@ -306,7 +312,7 @@ func TestSubmit_QueueFullKeepsTaskInTodo(t *testing.T) {
 	}
 
 	proc.open()
-	svc.Shutdown()
+	shutdown(t, svc)
 
 	for _, id := range ids[:3] {
 		if got := mustGet(t, svc, id); got.Status() != task.StatusDone {
@@ -323,7 +329,7 @@ func TestSubmit_ProcessingFailureMarksTaskFailed(t *testing.T) {
 	tk := mustCreate(t, svc, task.Params{Title: "без описания"})
 
 	mustSubmit(t, svc, tk.ID)
-	svc.Shutdown()
+	shutdown(t, svc)
 
 	got := mustGet(t, svc, tk.ID)
 	if got.Status() != task.StatusFailed {
@@ -365,7 +371,7 @@ func TestSubmit_SameTaskFromManyGoroutines(t *testing.T) {
 	}
 	close(begin)
 	wg.Wait()
-	svc.Shutdown()
+	shutdown(t, svc)
 
 	if accepted.Load() != 1 {
 		t.Fatalf("%d submissions accepted, want exactly 1", accepted.Load())
@@ -421,7 +427,7 @@ func TestConcurrentReadsDuringProcessing(t *testing.T) {
 	for id := task.ID(1); id <= 40; id++ {
 		mustSubmit(t, svc, id)
 	}
-	svc.Shutdown()
+	shutdown(t, svc)
 	close(stop)
 	readers.Wait()
 
@@ -449,7 +455,7 @@ func TestShutdown_FinishesAcceptedTasksAndRejectsNewOnes(t *testing.T) {
 
 	stopped := make(chan struct{})
 	go func() {
-		svc.Shutdown()
+		shutdown(t, svc)
 		close(stopped)
 	}()
 
@@ -489,7 +495,7 @@ func TestShutdown_FinishesAcceptedTasksAndRejectsNewOnes(t *testing.T) {
 			t.Errorf("task %d accepted before shutdown: %s, want done", id, got.Status())
 		}
 	}
-	svc.Shutdown()
+	shutdown(t, svc)
 }
 
 func TestCancelAndReopen(t *testing.T) {
@@ -580,7 +586,7 @@ func TestOverdue(t *testing.T) {
 	mustCreate(t, svc, task.Params{Title: "future", Deadline: start.AddDate(0, 1, 0)})
 
 	mustSubmit(t, svc, done.ID)
-	svc.Shutdown()
+	shutdown(t, svc)
 
 	if got, _ := svc.Overdue(); len(got) != 0 {
 		t.Fatalf("nothing should be overdue yet, got %v", idsOf(got))
@@ -614,7 +620,7 @@ func TestStats(t *testing.T) {
 	mustSubmit(t, svc, ok.ID)
 	mustSubmit(t, svc, bad.ID)
 	_, _ = svc.Cancel(cancelled.ID)
-	svc.Shutdown()
+	shutdown(t, svc)
 
 	stats, _ := svc.Stats()
 	want := map[task.Status]int{
@@ -629,11 +635,11 @@ func TestStats(t *testing.T) {
 }
 
 func TestNew_DefaultClockAndProcessor(t *testing.T) {
-	svc, err := service.New(storage.NewMemoryStore(), nil, nil, service.Config{Workers: 2, QueueSize: 1})
+	svc, err := service.New(storage.NewMemoryStore(), nil, nil, service.Config{Workers: 2, QueueSize: 1, TaskTimeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(svc.Shutdown)
+	t.Cleanup(func() { shutdown(t, svc) })
 
 	before := time.Now()
 	tk := mustCreate(t, svc, task.Params{Title: "x", Description: "Hello Go world"})
@@ -641,7 +647,7 @@ func TestNew_DefaultClockAndProcessor(t *testing.T) {
 		t.Fatalf("CreatedAt %v is not the current time", tk.CreatedAt)
 	}
 	mustSubmit(t, svc, tk.ID)
-	svc.Shutdown()
+	shutdown(t, svc)
 	if got := mustGet(t, svc, tk.ID); got.Result.Words != 3 {
 		t.Fatalf("default processor result = %+v, want 3 words", got.Result)
 	}
@@ -663,11 +669,11 @@ func (r brokenRepo) List() ([]task.Task, error) { return nil, r.err }
 var errDB = errors.New("database is down")
 
 func TestRepositoryErrorsArePropagated(t *testing.T) {
-	svc, err := service.New(brokenRepo{err: errDB}, &fakeClock{now: start}, nil, service.Config{Workers: 2, QueueSize: 1})
+	svc, err := service.New(brokenRepo{err: errDB}, &fakeClock{now: start}, nil, service.Config{Workers: 2, QueueSize: 1, TaskTimeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(svc.Shutdown)
+	t.Cleanup(func() { shutdown(t, svc) })
 
 	calls := map[string]func() error{
 		"create":  func() error { _, err := svc.Create(task.Params{Title: "x"}); return err },
@@ -695,4 +701,283 @@ func idsOf(tasks []task.Task) []task.ID {
 		ids = append(ids, tk.ID)
 	}
 	return ids
+}
+
+func shutdown(t *testing.T, svc *service.Service) {
+	t.Helper()
+	if err := svc.Shutdown(context.Background()); err != nil {
+		t.Errorf("Shutdown: %v", err)
+	}
+}
+
+type waitForContextProcessor struct {
+	ignoreError bool
+}
+
+func (p waitForContextProcessor) Process(ctx context.Context, t task.Task) (task.Result, error) {
+	<-ctx.Done()
+	if p.ignoreError {
+		return task.Analyze(context.Background(), t.Description)
+	}
+	return task.Result{}, ctx.Err()
+}
+
+type cancelAwareProcessor struct {
+	started chan task.ID
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	ctxErrs map[task.ID]error
+}
+
+func newCancelAwareProcessor() *cancelAwareProcessor {
+	return &cancelAwareProcessor{
+		started: make(chan task.ID, 100),
+		release: make(chan struct{}),
+		ctxErrs: make(map[task.ID]error),
+	}
+}
+
+func (p *cancelAwareProcessor) Process(ctx context.Context, t task.Task) (task.Result, error) {
+	p.started <- t.ID
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+	}
+	p.mu.Lock()
+	p.ctxErrs[t.ID] = ctx.Err()
+	p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return task.Result{}, err
+	}
+	return task.Analyze(ctx, t.Description)
+}
+
+func (p *cancelAwareProcessor) open() {
+	p.once.Do(func() { close(p.release) })
+}
+
+func newServiceWith(t *testing.T, proc service.Processor, cfg service.Config) *service.Service {
+	t.Helper()
+	svc, err := service.New(storage.NewMemoryStore(), &fakeClock{now: start}, proc, cfg)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+	return svc
+}
+
+func shutdownWithin(t *testing.T, svc *service.Service) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := svc.Shutdown(ctx); err != nil {
+		t.Fatalf("tasks did not finish in time, the task timeout did not fire: %v", err)
+	}
+}
+
+func TestProcessing_TimeoutMarksTaskFailed(t *testing.T) {
+	svc := newServiceWith(t, waitForContextProcessor{}, service.Config{Workers: 2, QueueSize: 5, TaskTimeout: 20 * time.Millisecond})
+	tk := mustCreate(t, svc, task.Params{Title: "x", Description: "текст для анализа"})
+
+	mustSubmit(t, svc, tk.ID)
+	shutdownWithin(t, svc)
+
+	got := mustGet(t, svc, tk.ID)
+	if got.Status() != task.StatusFailed {
+		t.Fatalf("status = %s, want failed", got.Status())
+	}
+	if got.FailReason != "processing timed out after 20ms" {
+		t.Errorf("FailReason = %q", got.FailReason)
+	}
+	if got.Result.Words != 0 || got.Result.Keywords != nil {
+		t.Errorf("timed-out task has a result: %+v", got.Result)
+	}
+}
+
+func TestProcessing_ResultAfterDeadlineIsNotCompleted(t *testing.T) {
+	svc := newServiceWith(t, waitForContextProcessor{ignoreError: true}, service.Config{Workers: 2, QueueSize: 5, TaskTimeout: 20 * time.Millisecond})
+	tk := mustCreate(t, svc, task.Params{Title: "x", Description: "текст для анализа"})
+
+	mustSubmit(t, svc, tk.ID)
+	shutdownWithin(t, svc)
+
+	got := mustGet(t, svc, tk.ID)
+	if got.Status() != task.StatusFailed || got.FailReason != "processing timed out after 20ms" {
+		t.Fatalf("status = %s, reason = %q; a result returned after the deadline must not complete the task", got.Status(), got.FailReason)
+	}
+}
+
+func TestShutdown_DeadlineCancelsUnfinishedTasks(t *testing.T) {
+	proc := newCancelAwareProcessor()
+	svc := newServiceWith(t, proc, service.Config{Workers: 2, QueueSize: 2, TaskTimeout: time.Minute})
+	t.Cleanup(proc.open)
+
+	var ids []task.ID
+	for i := 1; i <= 4; i++ {
+		ids = append(ids, mustCreate(t, svc, task.Params{Title: fmt.Sprint("t", i), Description: "текст"}).ID)
+	}
+	late := mustCreate(t, svc, task.Params{Title: "late", Description: "текст"})
+
+	mustSubmit(t, svc, ids[0])
+	mustSubmit(t, svc, ids[1])
+	receive(t, proc.started)
+	receive(t, proc.started)
+	mustSubmit(t, svc, ids[2])
+	mustSubmit(t, svc, ids[3])
+
+	stopCtx, cancelStop := context.WithCancel(context.Background())
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- svc.Shutdown(stopCtx) }()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		_, err := svc.Submit(late.ID)
+		if errors.Is(err, worker.ErrStopped) {
+			break
+		}
+		if !errors.Is(err, worker.ErrQueueFull) || time.Now().After(deadline) {
+			t.Fatalf("waiting for shutdown to start: err = %v", err)
+		}
+		runtime.Gosched()
+	}
+
+	cancelStop()
+	var err error
+	select {
+	case err = <-stopErr:
+	case <-time.After(timeout):
+		t.Fatal("Shutdown did not return after its deadline")
+	}
+
+	if !errors.Is(err, worker.ErrShutdownTimeout) {
+		t.Fatalf("Shutdown: err = %v, want ErrShutdownTimeout", err)
+	}
+	for _, id := range ids {
+		got := mustGet(t, svc, id)
+		if got.Status() != task.StatusFailed || got.FailReason != "processing canceled: shutdown deadline exceeded" {
+			t.Errorf("task %d: status %s, reason %q; want failed and canceled", id, got.Status(), got.FailReason)
+		}
+	}
+	if got := mustGet(t, svc, late.ID); got.Status() != task.StatusTodo {
+		t.Errorf("task rejected during shutdown: %s, want todo", got.Status())
+	}
+}
+
+func TestCreateAndSubmit(t *testing.T) {
+	svc, _ := newService(t, nil, 2, 5)
+
+	queued, err := svc.CreateAndSubmit(context.Background(), task.Params{Title: "x", Description: "Hello Go world"})
+	if err != nil {
+		t.Fatalf("CreateAndSubmit: %v", err)
+	}
+	if queued.ID != 1 || queued.Status() != task.StatusQueued {
+		t.Fatalf("returned task: id=%d status=%s, want 1 queued", queued.ID, queued.Status())
+	}
+	shutdown(t, svc)
+	if got := mustGet(t, svc, queued.ID); got.Status() != task.StatusDone || got.Result.Words != 3 {
+		t.Fatalf("after processing: status %s, result %+v", got.Status(), got.Result)
+	}
+}
+
+func TestCreateAndSubmit_CanceledContextCreatesNothing(t *testing.T) {
+	svc, _ := newService(t, nil, 2, 5)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := svc.CreateAndSubmit(ctx, task.Params{Title: "x", Description: "текст"})
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if list, _ := svc.List(service.Filter{}); len(list) != 0 {
+		t.Fatalf("a task was created for a canceled request: %v", idsOf(list))
+	}
+}
+
+func TestCreateAndSubmit_CallerContextDoesNotCancelProcessing(t *testing.T) {
+	proc := newCancelAwareProcessor()
+	svc := newServiceWith(t, proc, service.Config{Workers: 2, QueueSize: 5, TaskTimeout: time.Minute})
+	t.Cleanup(proc.open)
+
+	reqCtx, cancelRequest := context.WithCancel(context.Background())
+	tk, err := svc.CreateAndSubmit(reqCtx, task.Params{Title: "x", Description: "Hello Go world"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receive(t, proc.started)
+
+	cancelRequest()
+	proc.open()
+	shutdown(t, svc)
+
+	proc.mu.Lock()
+	ctxErr := proc.ctxErrs[tk.ID]
+	proc.mu.Unlock()
+	if ctxErr != nil {
+		t.Fatalf("processing context was canceled with the caller's context: %v", ctxErr)
+	}
+	if got := mustGet(t, svc, tk.ID); got.Status() != task.StatusDone {
+		t.Fatalf("status = %s, want done", got.Status())
+	}
+}
+
+func TestCreateAndSubmit_QueueFullCreatesNothing(t *testing.T) {
+	svc, proc := newBlockedService(t, 2, 1)
+	params := task.Params{Title: "x", Description: "текст"}
+
+	for i := 0; i < 2; i++ {
+		if _, err := svc.CreateAndSubmit(context.Background(), params); err != nil {
+			t.Fatal(err)
+		}
+		receive(t, proc.started)
+	}
+	if _, err := svc.CreateAndSubmit(context.Background(), params); err != nil {
+		t.Fatalf("third task should wait in the queue: %v", err)
+	}
+
+	_, err := svc.CreateAndSubmit(context.Background(), params)
+
+	if !errors.Is(err, worker.ErrQueueFull) {
+		t.Fatalf("err = %v, want ErrQueueFull", err)
+	}
+	if list, _ := svc.List(service.Filter{}); len(list) != 3 {
+		t.Fatalf("tasks = %v, want only the 3 accepted ones", idsOf(list))
+	}
+	proc.open()
+}
+
+func TestStopAccepting_RejectsSubmissionsButKeepsReads(t *testing.T) {
+	svc, _ := newService(t, nil, 2, 5)
+	existing := mustCreate(t, svc, task.Params{Title: "old"})
+
+	svc.StopAccepting()
+
+	_, err := svc.CreateAndSubmit(context.Background(), task.Params{Title: "new", Description: "текст"})
+	if !errors.Is(err, worker.ErrStopped) {
+		t.Fatalf("CreateAndSubmit after StopAccepting: err = %v, want ErrStopped", err)
+	}
+	if list, _ := svc.List(service.Filter{}); len(list) != 1 {
+		t.Fatalf("tasks = %v, want only the existing one", idsOf(list))
+	}
+	if got := mustGet(t, svc, existing.ID); got.Title != "old" {
+		t.Fatalf("Get after StopAccepting = %+v", got)
+	}
+}
+
+func TestDelayedProcessor(t *testing.T) {
+	proc := service.DelayedProcessor{Next: service.DescriptionAnalyzer{}, Delay: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := proc.Process(ctx, task.Task{Description: "текст"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+
+	fast := service.DelayedProcessor{Next: service.DescriptionAnalyzer{}, Delay: time.Nanosecond}
+	got, err := fast.Process(context.Background(), task.Task{Description: "Hello Go world"})
+	if err != nil || got.Words != 3 {
+		t.Fatalf("Process = %+v, %v", got, err)
+	}
 }
